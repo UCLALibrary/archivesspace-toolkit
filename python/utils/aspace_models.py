@@ -136,8 +136,12 @@ class Resource:
     @property
     def marcxml(self) -> str:
         """The MARCXML export as text, or "" if there's no valid export."""
+        if not self.has_marcxml:
+            return ""
         response = self.marcxml_response
-        if response is None or self.marcxml_error:
+        # The has_marcxml check already guarantees that response is not None,
+        # but the type checker doesn't know that.
+        if response is None:
             return ""
         return response.content.decode("utf-8")
 
