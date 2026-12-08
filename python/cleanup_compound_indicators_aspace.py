@@ -572,7 +572,8 @@ def _print_summary(summary: dict, dry_run: bool) -> None:
     :param dict summary: Dict containing summary info for the run.
     :param bool dry_run: If True, print a dry run report.
     """
-    lines = [f"{'*' * 5} {'DRY RUN' if dry_run else ''} SUMMARY {'*' * 5}"]
+    title = "DRY RUN SUMMARY" if dry_run else "SUMMARY"
+    lines = [f"{'*' * 5} {title} {'*' * 5}"]
     lines.extend(f"{label}: {count}" for label, count in summary.items())
     lines.append(f"{'*' * len(lines[0])}")
     for line in lines:

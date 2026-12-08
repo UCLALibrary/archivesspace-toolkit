@@ -107,12 +107,25 @@ class TestReplaceTopContainerInInstances(unittest.TestCase):
         )
 
     def test_input_not_changed(self):
+        # This tests that the new instances are copies, and the caller's instances
+        # are left as they were.
+        # Without the copy, every new instance would be the same dict, linked to
+        # whichever new box was set last.
         instances = [_container_instance(COMPOUND_URI, "7")]
         original = copy.deepcopy(instances)
-        _replace_top_container_in_instances(instances, COMPOUND_URI, ["/new/1"])
+        new_instances = _replace_top_container_in_instances(
+            instances, COMPOUND_URI, ["/new/1", "/new/2"]
+        )
+        self.assertEqual(
+            new_instances,
+            [_container_instance("/new/1", "7"), _container_instance("/new/2", "7")],
+        )
+        # Fails if the function edits the instance dicts in place.
         self.assertEqual(instances, original)
 
-    def test_no_link_to_original(self):
+    def test_unchanged_if_not_linked_to_compound_container(self):
+        # If no instance is linked to the compound container, the instances should be
+        # returned as they were.
         instances = [_container_instance(BOX_2_URI)]
         self.assertEqual(
             _replace_top_container_in_instances(instances, COMPOUND_URI, ["/new/1"]),
