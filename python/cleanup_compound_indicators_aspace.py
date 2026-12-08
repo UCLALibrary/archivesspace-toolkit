@@ -7,11 +7,15 @@ from collections import defaultdict
 from pathlib import Path
 from asnake.client import ASnakeClient
 
-from utils import start_run
+from utils import start_run, write_dicts_to_csv
 from utils.aspace_utils import (
     get_ao_refs_for_top_container_from_db,
     get_container_refs_from_db,
+    get_top_container_id,
 )
+
+# Written to the run's output folder if any compound container is skipped.
+SKIPPED_REPORT_FILENAME = "skipped_compound_containers.csv"
 
 # Logger available globally within this module.
 # Configuration is done by start_run(), which is called by main().
@@ -195,7 +199,8 @@ def _create_top_container(
 ) -> str | None:
     """Create a new top container in ArchivesSpace.
 
-    Returns the new TC URI on success, or None if dry_run is True or the API call fails.
+    Returns the new TC URI on success (or a placeholder URI if dry_run is True),
+    or None if the API call fails.
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param int repo_id: ASpace repository ID.
@@ -206,11 +211,18 @@ def _create_top_container(
         try:
             response = aspace_client.post(
                 f"/repositories/{repo_id}/top_containers", json=tc_body
-            ).json()
-            new_uri = f"/repositories/{repo_id}/top_containers/{response['id']}"
+            )
         except Exception as err:
-            logger.error(f"Error creating top container: {err}. Skipping.")
+            logger.error(f"Error creating top container: {err}.")
             return None
+        if response.status_code != 200:
+            # ASnake's own logging leaves out the response body, which has the reason.
+            logger.error(
+                f"Error creating top container: "
+                f"HTTP {response.status_code}: {response.text}"
+            )
+            return None
+        new_uri = f"/repositories/{repo_id}/top_containers/{response.json()['id']}"
     else:
         new_uri = f"/repositories/{repo_id}/top_containers/{{NEW_TC_ID}}"
     logger.info(
@@ -219,12 +231,72 @@ def _create_top_container(
     return new_uri
 
 
+def _instance_key(instance: dict) -> tuple:
+    """Return the fields that make two instances "the same" for relinking purposes:
+    instance type, top container, and the folder-level (child and grandchild)
+    container fields.
+
+    :param dict instance: An instance from an archival object's `instances` list.
+    :return: A hashable tuple of the instance's identifying fields.
+    """
+    sub_container = instance.get("sub_container", {})
+    return (
+        instance.get("instance_type", ""),
+        sub_container.get("top_container", {}).get("ref", ""),
+        sub_container.get("type_2", ""),
+        sub_container.get("indicator_2", ""),
+        sub_container.get("barcode_2", ""),
+        sub_container.get("type_3", ""),
+        sub_container.get("indicator_3", ""),
+    )
+
+
+def _replace_top_container_in_instances(
+    instances: list[dict], original_tc_uri: str, new_tc_uris: list[str]
+) -> list[dict]:
+    """Return a new `instances` list in which each instance linked to `original_tc_uri`
+    is replaced by one copy per URI in `new_tc_uris`.
+
+    Everything else is kept: instances linked to other top containers or to digital
+    objects, and every other field of a replaced instance, including the instance
+    type and the folder-level sub_container fields (e.g. `type_2`, `indicator_2`).
+    A copy is left out if the archival object already has the same instance (see
+    `_instance_key`), so reusing an existing box doesn't link it twice.
+
+    :param list[dict] instances: The archival object's current instances.
+    :param str original_tc_uri: URI of the compound top container being replaced.
+    :param list[str] new_tc_uris: URIs of the individual top containers to link instead.
+    :return: The new list of instances. The input list is not changed.
+    """
+    seen = {
+        _instance_key(instance)
+        for instance in instances
+        if instance.get("sub_container", {}).get("top_container", {}).get("ref")
+        != original_tc_uri
+    }
+    new_instances: list[dict] = []
+    for instance in instances:
+        sub_container = instance.get("sub_container", {})
+        if sub_container.get("top_container", {}).get("ref") != original_tc_uri:
+            new_instances.append(instance)
+            continue
+        for new_tc_uri in new_tc_uris:
+            new_instance = copy.deepcopy(instance)
+            new_instance["sub_container"]["top_container"] = {"ref": new_tc_uri}
+            key = _instance_key(new_instance)
+            if key in seen:
+                continue
+            seen.add(key)
+            new_instances.append(new_instance)
+    return new_instances
+
+
 def _update_archival_object(
     aspace_client: ASnakeClient,
     ao_ref: str,
     ao_body: dict,
     dry_run: bool,
-) -> None:
+) -> bool:
     """Update an archival object in ArchivesSpace.
 
     NOTE: The ASpace API uses POST to update archival objects,
@@ -234,112 +306,279 @@ def _update_archival_object(
     :param str ao_ref: The URI of the archival object to update.
     :param dict ao_body: The body of the archival object.
     :param bool dry_run: If True, log the intended updates without updating.
+    :return: True if the update succeeded (always True in a dry run), False otherwise.
     """
     if not dry_run:
         try:
-            aspace_client.post(ao_ref, json=ao_body).json()
+            response = aspace_client.post(ao_ref, json=ao_body)
         except Exception as err:
-            logger.error(f"Error updating archival object: {err}. Skipping.")
-            return None
+            logger.error(f"Error updating archival object {ao_ref}: {err}.")
+            return False
+        if response.status_code != 200:
+            logger.error(
+                f"Error updating archival object {ao_ref}: "
+                f"HTTP {response.status_code}: {response.text}"
+            )
+            return False
     logger.info(
         f"{'DRY RUN: Would update' if dry_run else 'Updated'} "
         f"instance(s) on archival object {ao_ref}"
     )
+    return True
 
 
 def _relink_archival_objects(
     aspace_client: ASnakeClient,
-    original_tc: dict,
+    original_tc_uri: str,
     new_tc_uris: list[str],
-    db_config: dict,
+    ao_refs: list[str],
     dry_run: bool,
-) -> None:
-    """Handles relinking archival objects from `original_tc`
-    to individual top containers `new_tc_uris`.
+) -> list[str]:
+    """Relink each archival object in `ao_refs` from `original_tc_uri`
+    to the individual top containers in `new_tc_uris`.
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
-    :param dict original_tc: The compound top container record being replaced.
+    :param str original_tc_uri: URI of the compound top container being replaced.
     :param list[str] new_tc_uris: URIs of individual top containers to link.
-    :param dict db_config: DB connection settings.
+    :param list[str] ao_refs: URIs of the archival objects linked to the original TC.
     :param bool dry_run: If True, log the intended updates without POSTing.
+    :return: URIs of archival objects that could not be fetched or updated.
+        Empty if every archival object was relinked.
     """
-    # Parse ID from original TC URI,
-    # because it's much faster when querying the DB.
-    # "0" used as default to satisfy int conversion in subsequent line,
-    # while also yielding an empty set from db query.
-    original_tc_uri = original_tc.get("uri", "0")
-    original_tc_id = int(original_tc_uri.split("/")[-1])
+    if ao_refs:
+        logger.info(
+            f"Found {len(ao_refs)} archival object{'s' if len(ao_refs) > 1 else ''} "
+            f"linked to compound top container {original_tc_uri}"
+        )
 
-    # There is no good way to retrieve all AOs linked to a TC via the API,
-    # so we use a database query instead.
-    ao_refs = get_ao_refs_for_top_container_from_db(db_config, original_tc_id)
-    if not ao_refs:
-        return  # no AOs linked to the original TC, so nothing to do.
-    logger.info(
-        f"Found {len(ao_refs)} archival object{'s' if len(ao_refs) > 1 else ''} "
-        f"linked to compound top container {original_tc_uri}"
-    )
-
-    # For each AO linked to the original TC,
-    # relink it to each of the new, individual TCs.
+    failed_refs: list[str] = []
     for ao_ref in ao_refs:
         try:
-            archival_object = aspace_client.get(ao_ref).json()
+            response = aspace_client.get(ao_ref)
         except Exception as err:
-            logger.error(f"Error fetching archival object {ao_ref}: {err}. Skipping.")
+            logger.error(f"Error fetching archival object {ao_ref}: {err}.")
+            failed_refs.append(ao_ref)
             continue
+        if response.status_code != 200:
+            logger.error(
+                f"Error fetching archival object {ao_ref}: "
+                f"HTTP {response.status_code}: {response.text}"
+            )
+            failed_refs.append(ao_ref)
+            continue
+        archival_object = response.json()
 
-        # Find the instance within the AO with ref to the original TC.
-        # The path of the ref is instance > sub_container > top_container > ref.
         original_instances = archival_object.get("instances", [])
-        new_instances = []
-        instance_type = ""
-        for instance in original_instances:
-            sub_container = instance.get("sub_container", {})
-            top_container = sub_container.get("top_container", {})
-            if top_container.get("ref", "") == original_tc_uri:
-                # Preserve instance type from original instance.
-                instance_type = instance.get("instance_type", "")
+        new_instances = _replace_top_container_in_instances(
+            original_instances, original_tc_uri, new_tc_uris
+        )
 
-        # Add new instances to the AO with ref to each of the new, individual TCs,
-        # with instance type preserved from original instance.
-        for new_tc_uri in new_tc_uris:
-            new_instances.append(
-                {
-                    "instance_type": instance_type,
-                    "sub_container": {"top_container": {"ref": new_tc_uri}},
-                }
-            )
-            logger.info(
-                f"Relinked archival object {ao_ref} to top container {new_tc_uri}"
-            )
-
-        # If the instances have changed, update the AO in ArchivesSpace,
-        # or log the intended update if dry_run.
-        if original_instances != new_instances:
-            archival_object["instances"] = new_instances
-            _update_archival_object(aspace_client, ao_ref, archival_object, dry_run)
+        archival_object["instances"] = new_instances
+        if not _update_archival_object(aspace_client, ao_ref, archival_object, dry_run):
+            failed_refs.append(ao_ref)
+            continue
+        logger.info(
+            f"{'DRY RUN: Would relink' if dry_run else 'Relinked'} "
+            f"archival object {ao_ref} from {original_tc_uri} to {new_tc_uris}"
+        )
+    return failed_refs
 
 
 def _delete_top_container(
     aspace_client: ASnakeClient, tc_uri: str, dry_run: bool
-) -> None:
+) -> bool:
     """Delete the given top container.
+
+    NOTE: ArchivesSpace deletes every instance still linked to a top container
+    when the container is deleted, so only call this once nothing is linked to it.
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param str tc_uri: The URI of the top container to delete.
     :param bool dry_run: If True, log the intended deletion without making the API call.
+    :return: True if the deletion succeeded (always True in a dry run), False otherwise.
     """
     if not dry_run:
         try:
-            aspace_client.delete(tc_uri).json()
+            response = aspace_client.delete(tc_uri)
         except Exception as err:
-            logger.error(f"Error deleting top container {tc_uri}: {err}. Skipping.")
-            return None
+            logger.error(f"Error deleting top container {tc_uri}: {err}.")
+            return False
+        if response.status_code != 200:
+            logger.error(
+                f"Error deleting top container {tc_uri}: "
+                f"HTTP {response.status_code}: {response.text}"
+            )
+            return False
     logger.info(
         f"{'DRY RUN: Would delete' if dry_run else 'Deleted'} "
         f"compound top container {tc_uri}"
     )
+    return True
+
+
+def _skip_compound_tc(compound_tc: dict, reason: str, details: str = "") -> dict:
+    """Log that a compound top container is being left in place for manual review,
+    and return a row for the skipped-containers report.
+
+    :param dict compound_tc: The compound top container being skipped.
+    :param str reason: Why it was skipped.
+    :param str details: Optional details, e.g. the records involved.
+    :return: A report row dict.
+    """
+    uri = compound_tc.get("uri", "")
+    logger.warning(
+        f"Skipping compound top container {uri}: {reason}"
+        f"{f' ({details})' if details else ''}. Manual review required."
+    )
+    return {
+        "Top Container URI": uri,
+        "Indicator": compound_tc.get("indicator", ""),
+        "Reason": reason,
+        "Details": details,
+    }
+
+
+def _cleanup_compound_tc(
+    aspace_client: ASnakeClient,
+    repo_id: int,
+    compound_tc: dict,
+    existing_indicators: set[str],
+    tcs_by_indicator: dict[str, list[dict]],
+    db_config: dict,
+    dry_run: bool,
+) -> dict | None:
+    """Replace one compound top container with individual top containers:
+    reuse or create one container per indicator, relink the archival objects,
+    then delete the compound container.
+
+    Every check that doesn't need a write is done before anything is changed, so that
+    a problem leaves the compound container and its links as they were. The compound
+    container is only deleted if every archival object was relinked.
+
+    :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
+    :param int repo_id: Target ASpace repository ID.
+    :param dict compound_tc: The top container with a compound indicator.
+    :param set[str] existing_indicators: Indicators already used in the resource.
+        Updated in place as containers are created.
+    :param dict[str, list[dict]] tcs_by_indicator: Top containers by indicator.
+        Updated in place as containers are created.
+    :param dict db_config: DB connection settings.
+    :param bool dry_run: If True, log all intended changes without making API writes.
+    :return: None if the compound container was replaced, otherwise a report row
+        (see `_skip_compound_tc`) explaining why it was left in place.
+    """
+    compound_uri = compound_tc.get("uri", "")
+    compound_indicator = compound_tc.get("indicator", "")
+
+    try:
+        individual_indicators = _parse_compound_indicator(compound_indicator)
+    except ValueError as err:
+        return _skip_compound_tc(
+            compound_tc, "Cannot safely parse compound indicator", str(err)
+        )
+    if not individual_indicators:
+        return _skip_compound_tc(
+            compound_tc, "Compound indicator has no individual indicators"
+        )
+    logger.info(
+        f"Parsed compound indicator for {compound_uri}: "
+        f"'{compound_indicator}' -> {individual_indicators}"
+    )
+
+    # An indicator that already has more than one container can't be reused safely.
+    ambiguous_indicators = {
+        indicator: [tc.get("uri", "") for tc in tcs_by_indicator[indicator]]
+        for indicator in individual_indicators
+        if len(tcs_by_indicator.get(indicator, [])) > 1
+    }
+    if ambiguous_indicators:
+        return _skip_compound_tc(
+            compound_tc,
+            "More than one existing top container has an indicator from this "
+            "compound indicator",
+            "; ".join(
+                f"'{indicator}': {', '.join(uris)}"
+                for indicator, uris in ambiguous_indicators.items()
+            ),
+        )
+
+    # There is no good way to retrieve all AOs linked to a TC via the API,
+    # so we use a database query instead.
+    ao_refs = get_ao_refs_for_top_container_from_db(
+        db_config, get_top_container_id(compound_uri)
+    )
+
+    # URIs of the reused or new individual top containers,
+    # in the order of the indicators.
+    individual_uris: list[str] = []
+    created_uris: list[str] = []
+    for indicator in individual_indicators:
+        if indicator in existing_indicators:
+            existing_uri = tcs_by_indicator[indicator][0].get("uri", "")
+            individual_uris.append(existing_uri)
+            logger.info(
+                f"Top container with indicator '{indicator}' already exists at "
+                f"{existing_uri}. It will be reused."
+            )
+            continue
+        # Otherwise, build a new top container for the indicator,
+        # with the same type and container profile as the compound TC,
+        # then post it to ArchivesSpace.
+        new_body = _build_new_top_container(compound_tc, indicator)
+        new_uri = _create_top_container(aspace_client, repo_id, new_body, dry_run)
+        if not new_uri:
+            # Containers already created for this compound container are left
+            # in place, unlinked: report them so they can be reviewed.
+            return _skip_compound_tc(
+                compound_tc,
+                f"Could not create a top container for indicator '{indicator}'",
+                (
+                    f"Created but not linked: {', '.join(created_uris)}"
+                    if created_uris
+                    else ""
+                ),
+            )
+        individual_uris.append(new_uri)
+        created_uris.append(new_uri)
+        existing_indicators.add(indicator)
+        tcs_by_indicator.setdefault(indicator, []).append(
+            {"uri": new_uri, "indicator": indicator}
+        )
+
+    failed_refs = _relink_archival_objects(
+        aspace_client, compound_uri, individual_uris, ao_refs, dry_run
+    )
+    if failed_refs:
+        # Deleting the compound container now would delete these AOs' instances.
+        return _skip_compound_tc(
+            compound_tc,
+            "Could not relink some archival objects, so the compound container "
+            "was not deleted",
+            ", ".join(failed_refs),
+        )
+
+    if not _delete_top_container(aspace_client, compound_uri, dry_run):
+        return _skip_compound_tc(
+            compound_tc,
+            "All archival objects were relinked, but the compound container "
+            "could not be deleted",
+        )
+    return None
+
+
+def _print_summary(summary: dict, dry_run: bool) -> None:
+    """Add summary info to the log and print a friendly message to the console.
+
+    :param dict summary: Dict containing summary info for the run.
+    :param bool dry_run: If True, print a dry run report.
+    """
+    title = "DRY RUN SUMMARY" if dry_run else "SUMMARY"
+    lines = [f"{'*' * 5} {title} {'*' * 5}"]
+    lines.extend(f"{label}: {count}" for label, count in summary.items())
+    lines.append(f"{'*' * len(lines[0])}")
+    for line in lines:
+        print(line)
+        logger.info(line)
 
 
 def _cleanup_compound_indicators(
@@ -348,7 +587,7 @@ def _cleanup_compound_indicators(
     resource_id: int,
     db_config: dict,
     dry_run: bool,
-) -> None:
+) -> list[dict]:
     """Cleanup compound box indicators for the given resource.
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
@@ -356,6 +595,8 @@ def _cleanup_compound_indicators(
     :param int resource_id: ASpace resource ID for the target collection.
     :param dict db_config: DB connection settings.
     :param bool dry_run: If True, log all intended changes without making API writes.
+    :return: Report rows for compound containers that were left in place
+        for manual review (see `_skip_compound_tc`).
     """
     if dry_run:
         logger.info("DRY RUN--NO UPDATES WILL BE MADE")
@@ -378,74 +619,37 @@ def _cleanup_compound_indicators(
         f"with compound indicators at {resource_uri}"
     )
 
+    skipped_rows: list[dict] = []
     for compound_tc in compound_tcs:
-        compound_uri = compound_tc.get("uri", "")
-        compound_indicator = compound_tc.get("indicator", "")
-
-        try:
-            individual_indicators = _parse_compound_indicator(compound_indicator)
-        except ValueError as err:
-            # Skip indicators that cannot be safely parsed.
-            logger.warning(
-                f"Cannot safely parse compound indicator on {compound_uri}: {err}. "
-                f"Manual review required."
-            )
-            continue
-
-        logger.info(
-            f"Parsed compound indicator for {compound_uri}: "
-            f"'{compound_indicator}' -> {individual_indicators}"
+        skipped_row = _cleanup_compound_tc(
+            aspace_client,
+            repo_id,
+            compound_tc,
+            existing_indicators,
+            tcs_by_indicator,
+            db_config,
+            dry_run,
         )
+        if skipped_row:
+            skipped_rows.append(skipped_row)
 
-        # List to hold URIs for the individual top containers
-        # that will be used for archival object relinking later.
-        individual_uris: list[str] = []
-        for indicator in individual_indicators:
-            # Check if the indicator already exists in the collection,
-            # and if so, add it to the list of individual URIs.
-            if indicator in existing_indicators:
-                existing_tcs = tcs_by_indicator[indicator]
-                # Log any cases where there is more than 1 TC with the same indicator
-                if len(existing_tcs) > 1:
-                    logger.warning(
-                        f"Found more than one top container with indicator '{indicator}' "
-                        f"in resource {resource_id}: {[tc.get('uri', '') for tc in existing_tcs]}. "
-                        "Manual review required."
-                    )
-                    continue
-                # After duplicate check, there should only be one TC per indicator,
-                # so we can safely use the first one.
-                existing_uri = existing_tcs[0].get("uri", "")
-                individual_uris.append(existing_uri)
-                logger.info(
-                    f"Top container with indicator '{indicator}' already exists at "
-                    f"{existing_uri}. It will be reused."
-                )
-            # Otherwise, build a new top container for the indicator,
-            # with the same type and container profile as the compound TC,
-            # then post it to ArchivesSpace.
-            else:
-                new_body = _build_new_top_container(compound_tc, indicator)
-                new_uri = _create_top_container(
-                    aspace_client, repo_id, new_body, dry_run
-                )
-                if new_uri:
-                    individual_uris.append(new_uri)
-                    existing_indicators.add(indicator)
-                    tcs_by_indicator[indicator].append(
-                        {"uri": new_uri, "indicator": indicator}
-                    )
-                else:
-                    logger.error(
-                        f"Failed to create top container for indicator '{indicator}': {new_body}"
-                    )
-                    continue
-        # Use list of reused or new top containers to relink archival objects
-        # then delete the original compound top container.
-        _relink_archival_objects(
-            aspace_client, compound_tc, individual_uris, db_config, dry_run
-        )
-        _delete_top_container(aspace_client, compound_uri, dry_run)
+    _print_summary(
+        {
+            "Compound containers found": len(compound_tcs),
+            (
+                "Compound containers that would be replaced"
+                if dry_run
+                else "Compound containers replaced"
+            ): len(compound_tcs)
+            - len(skipped_rows),
+            "Compound containers skipped for manual review": len(skipped_rows),
+        },
+        dry_run,
+    )
+    if skipped_rows:
+        report_path = write_dicts_to_csv(SKIPPED_REPORT_FILENAME, skipped_rows)
+        print(f"Skipped compound containers written to {report_path}")
+    return skipped_rows
 
 
 def main() -> None:
@@ -463,6 +667,9 @@ def main() -> None:
             add new instances linked to each single-box container.
         6. Remove archival object links to the original compound container.
         7. Delete the original compound container.
+
+    A compound container that can't be replaced safely is left in place, with its
+    links, and listed in skipped_compound_containers.csv for manual review.
     """
     args = _get_args()
     start_run(script_name=Path(__file__).stem, args=args)
