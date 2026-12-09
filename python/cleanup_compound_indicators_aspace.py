@@ -9,8 +9,8 @@ from asnake.client import ASnakeClient
 
 from utils import start_run, write_dicts_to_csv
 from utils.aspace_utils import (
-    get_ao_refs_for_top_container_from_db,
     get_container_refs_from_db,
+    get_records_linked_to_top_container_from_db,
     get_top_container_id,
 )
 
@@ -56,6 +56,16 @@ def _get_args() -> argparse.Namespace:
         "--dry_run",
         action="store_true",
         help="Log intended actions without updating ArchivesSpace.",
+    )
+    parser.add_argument(
+        "--exclude_unpublished",
+        action="store_true",
+        help=(
+            "Only replace compound containers whose linked archival objects are all "
+            "published. Others are left in place and listed in the skipped "
+            "containers report. By default, unpublished archival objects are "
+            "relinked too."
+        ),
     )
     return parser.parse_args()
 
@@ -154,7 +164,12 @@ def _get_all_top_containers(
         - tcs_by_indicator: dict with indicators as keys,
             and lists of TCs with that indicator as values, for duplicate checks.
     """
-    container_refs = get_container_refs_from_db(db_config, resource_id)
+    # Always get every container, published or not, so that an existing container
+    # is reused rather than duplicated. Whether a compound container is replaced is
+    # decided separately, in _cleanup_compound_tc().
+    container_refs = get_container_refs_from_db(
+        db_config, resource_id, include_unpublished=True
+    )
 
     logger.info(
         f"Fetched {len(container_refs)} container ref{'s' if len(container_refs) > 1 else ''} "
@@ -416,6 +431,61 @@ def _delete_top_container(
     return True
 
 
+def _get_unsafe_link_problems(
+    linked_records: list[dict], include_unpublished: bool
+) -> tuple[str, str] | None:
+    """Check whether any record linked to a compound top container would lose its link
+    if the container were replaced, because the script can't or won't relink it.
+    ArchivesSpace deletes every instance still linked to a top container when the
+    container is deleted.
+
+    :param list[dict] linked_records: Records linked to the compound top container,
+        from `get_records_linked_to_top_container_from_db`.
+    :param bool include_unpublished: If False, unpublished archival objects
+        won't be relinked, so they count as a problem.
+    :return: None if every linked record can be relinked, otherwise a tuple of
+        (reason, details) for the skipped-containers report.
+    """
+    problems: list[tuple[str, str, list[str]]] = [
+        (
+            "Linked to resource or accession records, which this script doesn't relink",
+            "Resources/accessions",
+            [r["uri"] for r in linked_records if r["record_type"] != "archival_object"],
+        ),
+        (
+            # The API returns 409 "Can't update an object that has been suppressed".
+            "Linked to suppressed archival objects, which ArchivesSpace doesn't "
+            "allow to be updated",
+            "Suppressed",
+            [
+                r["uri"]
+                for r in linked_records
+                if r["record_type"] == "archival_object" and r["suppressed"]
+            ],
+        ),
+    ]
+    if not include_unpublished:
+        problems.append(
+            (
+                "Linked to unpublished archival objects, which --exclude_unpublished "
+                "leaves out",
+                "Unpublished",
+                [
+                    r["uri"]
+                    for r in linked_records
+                    if r["record_type"] == "archival_object" and not r["publish"]
+                ],
+            )
+        )
+    found = [(reason, label, uris) for reason, label, uris in problems if uris]
+    if not found:
+        return None
+    return (
+        "; ".join(reason for reason, _, _ in found),
+        "; ".join(f"{label}: {', '.join(uris)}" for _, label, uris in found),
+    )
+
+
 def _skip_compound_tc(compound_tc: dict, reason: str, details: str = "") -> dict:
     """Log that a compound top container is being left in place for manual review,
     and return a row for the skipped-containers report.
@@ -446,6 +516,7 @@ def _cleanup_compound_tc(
     tcs_by_indicator: dict[str, list[dict]],
     db_config: dict,
     dry_run: bool,
+    include_unpublished: bool = True,
 ) -> dict | None:
     """Replace one compound top container with individual top containers:
     reuse or create one container per indicator, relink the archival objects,
@@ -454,6 +525,10 @@ def _cleanup_compound_tc(
     Every check that doesn't need a write is done before anything is changed, so that
     a problem leaves the compound container and its links as they were. The compound
     container is only deleted if every archival object was relinked.
+
+    A compound container is skipped if it's linked to a record that can't be relinked:
+    a suppressed archival object, a resource or accession, or (if include_unpublished
+    is False) an unpublished archival object.
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param int repo_id: Target ASpace repository ID.
@@ -464,6 +539,8 @@ def _cleanup_compound_tc(
         Updated in place as containers are created.
     :param dict db_config: DB connection settings.
     :param bool dry_run: If True, log all intended changes without making API writes.
+    :param bool include_unpublished: If True (the default), relink unpublished
+        archival objects too. If False, skip compound containers linked to any.
     :return: None if the compound container was replaced, otherwise a report row
         (see `_skip_compound_tc`) explaining why it was left in place.
     """
@@ -503,10 +580,20 @@ def _cleanup_compound_tc(
         )
 
     # There is no good way to retrieve all AOs linked to a TC via the API,
-    # so we use a database query instead.
-    ao_refs = get_ao_refs_for_top_container_from_db(
+    # so we use a database query instead. It returns every linked record,
+    # whatever its status, so that nothing is unlinked without a check.
+    linked_records = get_records_linked_to_top_container_from_db(
         db_config, get_top_container_id(compound_uri)
     )
+    link_problems = _get_unsafe_link_problems(linked_records, include_unpublished)
+    if link_problems:
+        reason, details = link_problems
+        return _skip_compound_tc(compound_tc, reason, details)
+    ao_refs = [
+        record["uri"]
+        for record in linked_records
+        if record["record_type"] == "archival_object"
+    ]
 
     # URIs of the reused or new individual top containers,
     # in the order of the indicators.
@@ -587,6 +674,7 @@ def _cleanup_compound_indicators(
     resource_id: int,
     db_config: dict,
     dry_run: bool,
+    include_unpublished: bool = True,
 ) -> list[dict]:
     """Cleanup compound box indicators for the given resource.
 
@@ -595,6 +683,9 @@ def _cleanup_compound_indicators(
     :param int resource_id: ASpace resource ID for the target collection.
     :param dict db_config: DB connection settings.
     :param bool dry_run: If True, log all intended changes without making API writes.
+    :param bool include_unpublished: If True (the default), compound containers
+        linked to unpublished archival objects are replaced, and those archival
+        objects relinked. If False, those compound containers are skipped.
     :return: Report rows for compound containers that were left in place
         for manual review (see `_skip_compound_tc`).
     """
@@ -629,6 +720,7 @@ def _cleanup_compound_indicators(
             tcs_by_indicator,
             db_config,
             dry_run,
+            include_unpublished,
         )
         if skipped_row:
             skipped_rows.append(skipped_row)
@@ -685,6 +777,7 @@ def main() -> None:
         resource_id=args.resource_id,
         db_config=db_config,
         dry_run=args.dry_run,
+        include_unpublished=not args.exclude_unpublished,
     )
 
 

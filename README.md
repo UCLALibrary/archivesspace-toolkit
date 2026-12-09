@@ -72,7 +72,7 @@ output/merge_duplicate_containers_aspace_resource_1415_20261023_093000/
 
 - The first line of the log records the command line and every parameter the script used, including defaults.
 - The output folder is only created if the run writes a file, so it won't exist for runs which only produce a log.
-- Cache files used by `--use_cache` (`alma_data_{holdings_id}.json`, `aspace_data_{resource_id}.json`) are kept in `output/cache/` instead, so later runs can reuse them.
+- Cache files used by `--use_cache` (`alma_data_{holdings_id}.json`, and `aspace_data_{resource_id}_with_unpublished.json` or, with `--exclude_unpublished`, `aspace_data_{resource_id}.json`) are kept in `output/cache/` instead, so later runs can reuse them.
 
 Other scripts write output files directly in `output/`.
 
@@ -171,7 +171,8 @@ The script takes the following required arguments:
 - `--config_file`: A YAML file containing configuration information used by the script, as described in the "API configuration files" section above.
 
 The script also takes the following optional arguments:
-- `--use_db`: If set, the script will get ArchivesSpace top container information from the database instead of the API. This is useful when the API times out.
+- `--use_db`: If set, the script will get ArchivesSpace top container information from the database instead of the API. This is useful when the API times out. It only matters with `--exclude_unpublished`: otherwise the database is always used (see [Unpublished and suppressed records](#unpublished-and-suppressed-records)).
+- `--exclude_unpublished`: If set, top containers linked only to unpublished or suppressed records are left out. By default they are included.
 - `--dry_run`: If set, the script will not make any changes to ArchivesSpace.
 - `--print_output`: If set, the script will print the output to the console in addition to writing it to the log file.
 - `--use_cache`: If set, the script will use cached Alma and ArchivesSpace data instead of making API calls. This is useful for speeding up the script when testing.
@@ -224,7 +225,7 @@ We have only barcoded a few collections so far, so the profiles may need to be a
 After running the script, you will see several output files (see [Log and output files](#log-and-output-files)):
 - `logs/add_alma_barcodes_to_archivesspace_resource_{resource_id}_{timestamp}.log`: The main log file.
 - `output/add_alma_barcodes_to_archivesspace_resource_{resource_id}_{timestamp}/unhandled_add_alma_barcodes_to_archivesspace.json`: A JSON file containing Alma items that were not matched to ArchivesSpace top containers.
-- `output/cache/aspace_data_{resource_id}.json`: A JSON file containing the ArchivesSpace top container data for the resource. This file is used as a data source for the script if the `--use_cache` flag is set.
+- `output/cache/aspace_data_{resource_id}_with_unpublished.json` (or `aspace_data_{resource_id}.json` with `--exclude_unpublished`): A JSON file containing the ArchivesSpace top container data for the resource. This file is used as a data source for the script if the `--use_cache` flag is set.
 - `output/cache/alma_data_{holdings_id}.json`: A JSON file containing the Alma item data for the collection. This file is used as a data source for the script if the `--use_cache` flag is set.
 
 The first two of these files are important for evaluating the script output. The log file ends with a summary statement describing the total number of Alma and ArchivesSpace records processed, the number of matches and non-matches, and the number of items with duplicate keys. If more than 80% of the items from each source are matched, the configuration profile is likely correct and the data is clean enough to run the script in the production environment.
@@ -264,6 +265,8 @@ To "undo" barcodes recorded in a log file, use the following CLI flags as additi
 1. `--undo_barcoding`: activates the utility
 2. `--use_log` {LOG_PATH}: provides the path to the relevant log file (e.g. `logs/add_alma_barcodes_to_archivesspace_resource_{resource_id}_{timestamp}.log`), which should include event messages in the format "Added barcode to top container {TOP_CONTAINER_REF}"
 
+With `--use_log`, every container listed in the log is included, published or not, whatever `--exclude_unpublished` is set to.
+
 Note that `--use_log` cannot be used without `--undo_barcoding`. However, if `--undo_barcoding` is used without `--use_log`, the utility will prompt twice for confirmation before deleting all barcodes related to the provided `resource_id`.
 
 The utility also accepts the `--dry_run` flag, for mock usage before running it live.
@@ -294,7 +297,8 @@ The script takes the following required arguments:
 The script also takes the following optional arguments:
 
 - `--repo_id`: The ASpace repository ID (default: 2)
-- `--use_db`: If set, the script will get the list of ArchivesSpace top containers from the database instead of the API. Recommended for large collections where the API may time out. This only affects how containers are retrieved; the database is always used to check for false duplicates.
+- `--use_db`: If set, the script will get the list of ArchivesSpace top containers from the database instead of the API. Recommended for large collections where the API may time out. This only affects how containers are retrieved, and only with `--exclude_unpublished`: otherwise the database is always used (see [Unpublished and suppressed records](#unpublished-and-suppressed-records)). The database is always used to check for false duplicates.
+- `--exclude_unpublished`: If set, top containers linked only to unpublished or suppressed records are left out. By default they are included.
 - `--dry_run`: If set, the script will not make any changes to ArchivesSpace. Log output will be in a more human-readable format for easier review.
 - `--print_output`: If set, the script will print log output to the console in addition to writing it to the log file.
 - `--use_cache`: If set, the script will use cached Alma and ASpace data from a previous run instead of making API calls.
@@ -384,6 +388,43 @@ The report has one row for each top container in a group of duplicates, includin
 - `tc_link`: A link to the top container, built from the `baseurl` in the configuration file.
 
 
+## Unpublished and suppressed records
+
+By default, these scripts include top containers and archival objects whether they are published or not, and whether they are suppressed or not:
+- `reconcile_containers_bibs.py`
+- `add_alma_barcodes_to_archivesspace.py`, `migrate_alma_metadata_to_archivesspace.py`, and `migrate_alma_barcodes_and_metadata_to_archivesspace.py`
+- `cleanup_compound_indicators_aspace.py`
+- `merge_duplicate_containers_aspace.py`
+
+Each takes an `--exclude_unpublished` flag, which leaves out top containers linked only to unpublished or suppressed archival objects, and those archival objects. (`cleanup_compound_indicators_aspace.py` instead leaves compound boxes linked to unpublished archival objects in place: see [Compound boxes that are left in place](#compound-boxes-that-are-left-in-place).) Other scripts, such as `find_duplicate_indicators.py` and `get_container_counts.py`, still only count containers linked to at least one published, unsuppressed archival object.
+
+What including them changes, for each script:
+- `reconcile_containers_bibs.py` matches boxes holding only unpublished material to their Alma items, instead of reporting the items as missing. Its ASpace report has a `Linked to Published Record` column (`Yes` / `No`), taken from ArchivesSpace's own calculation, which also counts a record as unpublished if a series or collection above it is.
+- The Alma migration scripts can match and update boxes holding only unpublished material, and work on unpublished collections. Placeholder boxes for backlog or accession material can now be matched too, if no other box has the same indicator (see [False duplicate top containers](#false-duplicate-top-containers)).
+- `merge_duplicate_containers_aspace.py` merges boxes holding only unpublished material, and counts unpublished and suppressed archival objects when choosing which box to keep.
+- `cleanup_compound_indicators_aspace.py` relinks unpublished archival objects to the new boxes. It never deletes a compound box that is still linked to anything it can't relink; see below.
+
+The ArchivesSpace API can't list top containers in the unpublished part of a collection: `/repositories/:repo_id/resources/:id/top_containers` returns nothing for an unpublished or suppressed resource, and nothing linked only to unpublished or suppressed archival objects or their descendants. So the database is always used to list containers unless `--exclude_unpublished` is set, and the migration scripts' `--use_db` only matters with that flag.
+
+The database only finds containers linked to a collection's archival objects, not containers linked directly to the collection record, which the API does find. `reconcile_containers_bibs.py`, `merge_duplicate_containers_aspace.py` and `cleanup_compound_indicators_aspace.py` always use the database, so they never include those containers. The Alma migration scripts only include them when run with `--exclude_unpublished` and without `--use_db`.
+
+### What counts as unpublished
+
+ArchivesSpace treats an archival object as unpublished if it, or any series or collection above it, is unpublished or suppressed. This only matters with `--exclude_unpublished`: by default, nothing is left out.
+
+With `--exclude_unpublished`, the Alma migration scripts use ArchivesSpace's own calculation (each top container's `is_linked_to_published_record`). `reconcile_containers_bibs.py`, `merge_duplicate_containers_aspace.py` and `cleanup_compound_indicators_aspace.py` check only each record's own Publish and Suppressed settings. So with that flag, those three still include a published archival object in an unpublished series or collection, and the boxes linked to it. `find_duplicate_indicators.py` and `get_container_counts.py` work the same way when run with `--use_db`.
+
+### Compound boxes that are left in place
+
+ArchivesSpace deletes every instance still linked to a top container when the container is deleted, and won't let the API update a suppressed record. So `cleanup_compound_indicators_aspace.py` checks each compound box before changing anything, and leaves it in place, with all its links, if it is linked to:
+- a suppressed archival object;
+- a resource or accession record (it only relinks archival objects);
+- an unpublished archival object, when run with `--exclude_unpublished`;
+
+or if any of its indicators already belongs to more than one box. It also leaves the box in place if a new box can't be created, or any archival object can't be relinked. Each skipped box is listed in `skipped_compound_containers.csv`, in the run's output folder, with the reason and the records involved. Boxes created before a failure are listed there too, since they are left unlinked.
+
+When it relinks an archival object, only the instance linked to the compound box is replaced, by one instance per new box. Its other instances, and the instance's folder-level fields (e.g. "Folder 3"), are kept.
+
 ## False duplicate top containers
 
 A "false duplicate" is a top container that shares an indicator (e.g. "Box 1") with a real container, but is a placeholder for backlog or accession material. A top container is treated as one if the title of a **directly linked archival object** (usually a File) or of **that archival object's immediate parent** (usually a Series) contains either of these words:
@@ -408,6 +449,8 @@ Because of the false duplicate check, these scripts require database connection 
 - `migrate_alma_barcodes_and_metadata_to_archivesspace.py`
 
 `--use_db`, where available, still only controls how the list of top containers is retrieved.
+
+`add_alma_barcodes_to_archivesspace.py` also needs database settings, unless run with `--exclude_unpublished` and without `--use_db`: see [Unpublished and suppressed records](#unpublished-and-suppressed-records). `cleanup_compound_indicators_aspace.py` and `reconcile_containers_bibs.py` always need them.
 
 When running against hosted ArchivesSpace, a database tunnel must be open; see [Accessing hosted databases](#accessing-hosted-databases-ucla-only). `run_aspace_script.sh` opens one automatically.
 

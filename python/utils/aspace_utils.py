@@ -15,6 +15,11 @@ from requests import Response
 from utils.aspace_models import Resource
 from utils.generic_utils import read_from_cache, write_json_output
 
+# Added to queries that join `archival_object ao` when unpublished and suppressed
+# archival objects should be left out. Only the AO's own flags are checked, not
+# its ancestors' or the resource's. Fixed text, so safe to put into a query.
+PUBLISHED_AO_FILTER = "and ao.publish = 1 and ao.suppressed = 0"
+
 
 def get_container_refs_from_api(
     aspace_client: ASnakeClient, repo_id: int, resource_id: int
@@ -23,6 +28,11 @@ def get_container_refs_from_api(
     obtained via API call.
     This API call can fail via timeout in hosted environments, when
     more than a few thousand containers are associated with the resource.
+
+    The endpoint only returns containers in the published part of the collection:
+    nothing for an unpublished or suppressed resource, and nothing linked only to
+    unpublished or suppressed archival objects or their descendants. There is no
+    option to include them; use `get_container_refs_from_db` for that.
 
     :param ASnakeClient aspace_client: ASnakeClient instance.
     :param int repo_id: ASpace repository ID from which to retrieve containers.
@@ -35,14 +45,23 @@ def get_container_refs_from_api(
     return set(tc["ref"] for tc in container_refs)
 
 
-def get_container_refs_from_db(db_settings: dict, resource_id: int) -> set[str]:
+def get_container_refs_from_db(
+    db_settings: dict, resource_id: int, *, include_unpublished: bool = False
+) -> set[str]:
     """Returns a de-duped set of _ref_ top container URIs for the given resource_id,
     obtained via database query.
     This is intended as an alternative for resources with more than a few thousand
     containers, as the API call may time out.
 
+    Only containers linked to the resource's archival objects are found, not any
+    linked directly to the resource record.
+
     :param dict db_settings: A dict with DB connection details.
     :param int resource_id: ASpace resource ID for target collection.
+    :param bool include_unpublished: If True, include containers linked only to
+        unpublished or suppressed archival objects. If False (the default), only
+        containers linked to at least one published, unsuppressed archival object
+        are returned.
     :return: A set of container refs.
     """
     mysql_client = connect(
@@ -52,7 +71,7 @@ def get_container_refs_from_db(db_settings: dict, resource_id: int) -> set[str]:
         password=db_settings.get("password"),
     )
 
-    query = """
+    query = f"""
         select distinct
             concat('/repositories/', r.repo_id, '/top_containers/', tc.id) as container_uri
         from resource r
@@ -62,8 +81,7 @@ def get_container_refs_from_db(db_settings: dict, resource_id: int) -> set[str]:
         inner join top_container_link_rlshp tclr on sc.id = tclr.sub_container_id
         inner join top_container tc on tclr.top_container_id = tc.id
         where r.id = %s
-        and ao.publish = 1 -- true
-        and ao.suppressed = 0 -- false
+        {"" if include_unpublished else PUBLISHED_AO_FILTER}
         order by container_uri
     """
     # Parameterized query requires tuple of values
@@ -172,12 +190,17 @@ def get_ao_external_ids_by_source_from_db(
 def get_ao_refs_for_top_container_from_db(
     db_settings: dict,
     top_container_id: int,
+    *,
+    include_unpublished: bool = False,
 ) -> list[str]:
     """Return de-duped archival object refs linked to the given top container ID
-    via a database query. Filters for published and non-suppressed archival objects.
+    via a database query.
 
     :param dict db_settings: A dict with DB connection details.
     :param int top_container_id: ASpace top container ID.
+    :param bool include_unpublished: If True, include unpublished and suppressed
+        archival objects. If False (the default), only published, unsuppressed ones
+        are returned.
     :return: A list of archival object refs.
     """
     mysql_client = connect(
@@ -189,7 +212,7 @@ def get_ao_refs_for_top_container_from_db(
 
     # This adapts the query used in `_get_container_refs_from_db` to return
     # the set of archival object refs linked to the given top container.
-    query = """
+    query = f"""
         select distinct
             concat('/repositories/', r.repo_id, '/archival_objects/', ao.id) as ao_uri
         from resource r
@@ -199,8 +222,7 @@ def get_ao_refs_for_top_container_from_db(
         inner join top_container_link_rlshp tclr on sc.id = tclr.sub_container_id
         inner join top_container tc on tclr.top_container_id = tc.id
         where tc.id = %s
-        and ao.publish = 1
-        and ao.suppressed = 0
+        {"" if include_unpublished else PUBLISHED_AO_FILTER}
         order by ao_uri
     """
 
@@ -215,12 +237,17 @@ def get_ao_refs_for_top_container_from_db(
 def get_ao_titles_for_top_container_from_db(
     db_settings: dict,
     top_container_id: int,
+    *,
+    include_unpublished: bool = False,
 ) -> list[str]:
     """Return de-duped archival object titles linked to the given top container ID
-    via a database query. Filters for published and non-suppressed archival objects.
+    via a database query.
 
     :param dict db_settings: A dict with DB connection details.
     :param int top_container_id: ASpace top container ID.
+    :param bool include_unpublished: If True, include unpublished and suppressed
+        archival objects. If False (the default), only published, unsuppressed ones
+        are returned.
     :return: A list of archival object titles.
     """
     mysql_client = connect(
@@ -232,7 +259,7 @@ def get_ao_titles_for_top_container_from_db(
 
     # Same join structure as `get_ao_refs_for_top_container_from_db`,
     # selecting title instead of building a ref URI.
-    query = """
+    query = f"""
         select distinct
             ao.title as ao_title
         from resource r
@@ -242,8 +269,7 @@ def get_ao_titles_for_top_container_from_db(
         inner join top_container_link_rlshp tclr on sc.id = tclr.sub_container_id
         inner join top_container tc on tclr.top_container_id = tc.id
         where tc.id = %s
-        and ao.publish = 1
-        and ao.suppressed = 0
+        {"" if include_unpublished else PUBLISHED_AO_FILTER}
         order by ao_title
     """
 
@@ -255,20 +281,99 @@ def get_ao_titles_for_top_container_from_db(
     return ao_titles
 
 
-def _get_containers_from_container_refs(
-    aspace_client: ASnakeClient, container_refs: set[str]
+def get_records_linked_to_top_container_from_db(
+    db_settings: dict, top_container_id: int
 ) -> list[dict]:
-    """Returns a list of full container dicts for the given refs,
-    filtered to those linked to a published resource.
+    """Return every record linked to the given top container through an instance,
+    via a database query.
+
+    Unlike `get_ao_refs_for_top_container_from_db`, this does NOT filter on
+    publish/suppressed status, and also returns resources and accessions linked
+    directly to the container. It's meant for checking what deleting the container
+    would affect: ASpace deletes every instance linked to a top container when the
+    container is deleted.
+
+    :param dict db_settings: A dict with DB connection details.
+    :param int top_container_id: ASpace top container ID.
+    :return: A list of dicts with keys `uri`, `record_type` ("archival_object",
+        "resource" or "accession"), `publish` and `suppressed`, ordered by record type
+        and URI. `publish` and `suppressed` are True or False for archival objects,
+        and None for other records.
+    """
+    mysql_client = connect(
+        host=db_settings.get("host"),
+        database=db_settings.get("database"),
+        user=db_settings.get("user"),
+        password=db_settings.get("password"),
+    )
+
+    # Each instance belongs to exactly one archival object, resource or accession,
+    # so exactly one of the three ID columns is set in each row.
+    query = """
+        select distinct
+            tc.repo_id,
+            i.archival_object_id,
+            i.resource_id,
+            i.accession_id,
+            ao.publish,
+            ao.suppressed
+        from top_container tc
+        inner join top_container_link_rlshp tclr on tc.id = tclr.top_container_id
+        inner join sub_container sc on tclr.sub_container_id = sc.id
+        inner join instance i on sc.instance_id = i.id
+        left join archival_object ao on i.archival_object_id = ao.id
+        where tc.id = %s
+    """
+
+    cursor = mysql_client.cursor(DictCursor)
+    cursor.execute(query, (top_container_id,))
+    rows = cursor.fetchall()
+    cursor.close()
+    mysql_client.close()
+
+    records = []
+    for row in rows:
+        if row["archival_object_id"] is not None:
+            record_type, record_id = "archival_object", row["archival_object_id"]
+        elif row["resource_id"] is not None:
+            record_type, record_id = "resource", row["resource_id"]
+        else:
+            record_type, record_id = "accession", row["accession_id"]
+        is_ao = record_type == "archival_object"
+        records.append(
+            {
+                # URIs use the plural: archival_objects, resources, accessions.
+                "uri": f"/repositories/{row['repo_id']}/{record_type}s/{record_id}",
+                "record_type": record_type,
+                # Flags are only fetched for archival objects. The publish column
+                # allows NULL; count that as unpublished.
+                "publish": row["publish"] == 1 if is_ao else None,
+                "suppressed": row["suppressed"] == 1 if is_ao else None,
+            }
+        )
+    return sorted(records, key=lambda record: (record["record_type"], record["uri"]))
+
+
+def get_containers_from_container_refs(
+    aspace_client: ASnakeClient,
+    container_refs: set[str],
+    *,
+    include_unpublished: bool = False,
+) -> list[dict]:
+    """Returns a list of full container dicts for the given refs.
 
     :param ASnakeClient aspace_client: ASnakeClient instance.
     :param set[str] container_refs: A set of top container ref URIs.
+    :param bool include_unpublished: If False (the default), leave out containers whose
+        `is_linked_to_published_record` is false. ASpace works this out from the
+        linked records and their ancestors, so it can be false for a container
+        linked to a published archival object in an unpublished series or resource.
     :return: A list of container dicts.
     """
     containers = []
     for ref in container_refs:
         tc_json: dict = aspace_client.get(ref).json()
-        if not tc_json.get("is_linked_to_published_record"):
+        if not include_unpublished and not tc_json.get("is_linked_to_published_record"):
             # Skip containers that are not linked to a published resource.
             continue
         containers.append(tc_json)
@@ -375,30 +480,61 @@ def get_aspace_containers(
     resource_id: int,
     use_db: bool,
     use_cache: bool,
+    *,
+    include_unpublished: bool = False,
+    logger=None,
 ) -> list[dict]:
     """Returns full container data for all top containers linked to the given resource,
     using a cache file if available.
+
+    The API can't list containers in the unpublished part of a collection (see
+    `get_container_refs_from_api`), so if include_unpublished is True, container refs
+    always come from the database, whatever use_db is.
 
     :param ASnakeClient aspace_client: ASnakeClient instance.
     :param int repo_id: ASpace repository ID.
     :param int resource_id: ASpace resource ID for target collection.
     :param bool use_db: If True, get container refs from DB instead of API.
     :param bool use_cache: If True, read from cache file if available.
-    :return: A list of container dicts linked to published resources.
+    :param bool include_unpublished: If True, include containers linked only to
+        unpublished or suppressed records. If False (the default), only include
+        containers linked to a published record. Each setting has its own cache file.
+    :param logger: Optional logger.
+    :return: A list of container dicts.
+    :raises ValueError: If the database is needed but has no settings in the config.
     """
     containers = None
-    aspace_cache_file = f"aspace_data_{resource_id}.json"
+    # A cache from one setting must never be read for the other. Published-only
+    # data keeps the name it had before include_unpublished existed.
+    if include_unpublished:
+        aspace_cache_file = f"aspace_data_{resource_id}_with_unpublished.json"
+    else:
+        aspace_cache_file = f"aspace_data_{resource_id}.json"
     if use_cache:
         containers = read_from_cache(aspace_cache_file)
     if not containers:
-        if use_db:
+        if use_db or include_unpublished:
+            if include_unpublished and not use_db and logger:
+                logger.info(
+                    "Getting top containers from the database, since the API "
+                    "can't include unpublished or suppressed records"
+                )
             db_settings = aspace_client.config.get("database")
-            container_refs = get_container_refs_from_db(db_settings, resource_id)
+            if not db_settings:
+                raise ValueError(
+                    "Database connection settings (`database` in the config file) "
+                    "are required to get top containers from the database."
+                )
+            container_refs = get_container_refs_from_db(
+                db_settings, resource_id, include_unpublished=include_unpublished
+            )
         else:
             container_refs = get_container_refs_from_api(
                 aspace_client, repo_id, resource_id
             )
-        containers = _get_containers_from_container_refs(aspace_client, container_refs)
+        containers = get_containers_from_container_refs(
+            aspace_client, container_refs, include_unpublished=include_unpublished
+        )
         write_json_output(containers, aspace_cache_file, write_cache=True)
     return containers
 
@@ -671,7 +807,7 @@ def get_resource_marcxml_response(
     aspace_client: ASnakeClient,
     resource_id: int,
     repo_id: int = 2,
-    include_unpublished: bool = False,
+    include_unpublished_marc: bool = False,
 ) -> Response:
     """Request a resource's MARCXML export from ASpace, and return the raw response.
 
@@ -680,8 +816,9 @@ def get_resource_marcxml_response(
     Resource as marcxml_response; Resource.marcxml and Resource.marcxml_error then
     interpret it.
 
-    include_unpublished is passed as the endpoint's include_unpublished_marc parameter,
-    whose ASpace default is false.
+    include_unpublished_marc is passed as the endpoint's parameter of the same name,
+    whose ASpace default is false. It controls unpublished content within the export,
+    such as notes and linked agents, not which resources can be exported.
 
     Network errors (e.g. a dropped connection) are not caught here, since they would
     affect every resource, not just this one.
@@ -689,12 +826,13 @@ def get_resource_marcxml_response(
     :param ASnakeClient aspace_client: ASnakeClient instance.
     :param int resource_id: The ID of the resource to export.
     :param int repo_id: The ArchivesSpace repository ID. Defaults to 2.
-    :param bool include_unpublished: Whether to include unpublished content.
+    :param bool include_unpublished_marc: Whether to include unpublished content
+        in the export.
     :return: The export endpoint's response, whatever its status.
     """
     return aspace_client.get(
         f"/repositories/{repo_id}/resources/marc21/{resource_id}.xml",
-        params={"include_unpublished_marc": str(include_unpublished).lower()},
+        params={"include_unpublished_marc": str(include_unpublished_marc).lower()},
     )
 
 
@@ -703,7 +841,7 @@ def get_resource(
     resource_id: int,
     repo_id: int = 2,
     include_marcxml: bool = False,
-    include_unpublished: bool = False,
+    include_unpublished_marc: bool = False,
 ) -> Resource:
     """Fetch a resource record, and optionally its MARCXML export, as a Resource.
 
@@ -716,7 +854,7 @@ def get_resource(
     :param int resource_id: The ID of the resource to fetch.
     :param int repo_id: The ArchivesSpace repository ID. Defaults to 2.
     :param bool include_marcxml: Whether to also fetch the MARCXML export.
-    :param bool include_unpublished: Passed to get_resource_marcxml_response().
+    :param bool include_unpublished_marc: Passed to get_resource_marcxml_response().
     :return: A Resource for the given ID.
     """
     resource = Resource(resource_id=resource_id, repo_id=repo_id)
@@ -725,7 +863,7 @@ def get_resource(
         resource.data = data
     if include_marcxml and resource.found:
         resource.marcxml_response = get_resource_marcxml_response(
-            aspace_client, resource_id, repo_id, include_unpublished
+            aspace_client, resource_id, repo_id, include_unpublished_marc
         )
     return resource
 
@@ -735,7 +873,7 @@ def get_resources(
     resource_ids: list[int],
     repo_id: int = 2,
     include_marcxml: bool = False,
-    include_unpublished: bool = False,
+    include_unpublished_marc: bool = False,
 ) -> list[Resource]:
     """Fetch several resources with get_resource().
 
@@ -747,12 +885,16 @@ def get_resources(
     :param list[int] resource_ids: IDs of the resources to fetch.
     :param int repo_id: The ArchivesSpace repository ID. Defaults to 2.
     :param bool include_marcxml: Whether to also fetch each MARCXML export.
-    :param bool include_unpublished: Passed to get_resource_marcxml_response().
+    :param bool include_unpublished_marc: Passed to get_resource_marcxml_response().
     :return: One Resource per resource ID, in input order.
     """
     return [
         get_resource(
-            aspace_client, resource_id, repo_id, include_marcxml, include_unpublished
+            aspace_client,
+            resource_id,
+            repo_id,
+            include_marcxml,
+            include_unpublished_marc,
         )
         for resource_id in resource_ids
     ]

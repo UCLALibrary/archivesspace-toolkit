@@ -65,6 +65,8 @@ def _get_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Get ASpace containers from database instead of API (for large collections). "
+            "Only affects runs with --exclude_unpublished: otherwise containers always "
+            "come from the database, since the API can't include unpublished records. "
             "Database settings are required either way."
         ),
     )
@@ -82,6 +84,14 @@ def _get_args() -> argparse.Namespace:
         "--use_cache",
         action="store_true",
         help="Read Alma and ASpace data from cached files if available",
+    )
+    parser.add_argument(
+        "--exclude_unpublished",
+        action="store_true",
+        help=(
+            "Leave out top containers and archival objects that are unpublished "
+            "or suppressed. By default they are included."
+        ),
     )
     return parser.parse_args()
 
@@ -525,7 +535,13 @@ def main() -> None:
     logger.info(f"Found {len(alma_items)} items in Alma")
 
     aspace_containers = get_aspace_containers(
-        aspace_client, args.repo_id, args.resource_id, args.use_db, args.use_cache
+        aspace_client,
+        args.repo_id,
+        args.resource_id,
+        args.use_db,
+        args.use_cache,
+        include_unpublished=not args.exclude_unpublished,
+        logger=logger,
     )
     logger.info(f"Found {len(aspace_containers)} top containers in ASpace")
 

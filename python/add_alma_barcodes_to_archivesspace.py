@@ -15,7 +15,10 @@ from utils import (
     write_json_output,
 )
 from utils.alma_utils import get_alma_items_from_alma
-from utils.aspace_utils import get_container_refs_from_api, get_container_refs_from_db
+from utils.aspace_utils import (
+    get_aspace_containers,
+    get_containers_from_container_refs,
+)
 
 # Logger available globally within this module.
 # Configuration is done by start_run(), which is called by main().
@@ -48,7 +51,11 @@ def _get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--use_db",
-        help="Get containers from database instead of API",
+        help=(
+            "Get containers from database instead of API. Only affects runs with "
+            "--exclude_unpublished: otherwise containers always come from the "
+            "database, since the API can't include unpublished records."
+        ),
         action="store_true",
     )
     parser.add_argument(
@@ -75,31 +82,16 @@ def _get_args() -> argparse.Namespace:
         "--use_log",
         help="Log file to use when undoing barcoding",
     )
+    parser.add_argument(
+        "--exclude_unpublished",
+        action="store_true",
+        help=(
+            "Leave out top containers and archival objects that are unpublished "
+            "or suppressed. By default they are included."
+        ),
+    )
     args = parser.parse_args()
     return args
-
-
-def _get_containers_from_container_refs(
-    aspace_client: ASnakeClient, container_refs: set[str]
-) -> list[dict]:
-    """Returns a list of container data, given a set of container refs.
-
-    :param ASnakeClient aspace_client: ASnakeClient instance.
-    :param set[str] container_refs: A set of container refs.
-    :return: A list of containers.
-    """
-    containers = []
-    for tc in container_refs:
-        tc_json: dict = aspace_client.get(tc).json()
-        # Check that the container is linked to a published resource.
-        if not tc_json.get("is_linked_to_published_record"):
-            logger.info(
-                f"Top container {tc_json.get('uri')} is not linked to a published resource"
-            )
-            # Skip unlinked containers.
-            continue
-        containers.append(tc_json)
-    return containers
 
 
 def get_alma_items(
@@ -129,50 +121,6 @@ def get_alma_items(
         logger.info(f"Caching Alma data in {alma_cache_file}")
         write_json_output(alma_items, alma_cache_file, write_cache=True)
     return alma_items
-
-
-def get_aspace_containers(
-    aspace_client: ASnakeClient,
-    repo_id: int,
-    resource_id: int,
-    use_db: bool,
-    use_cache: bool,
-) -> list[dict]:
-    """Given a set of top container ref URIs, obtain the full container data as JSON
-    for each one that linked to a published resource.
-    Returns a list of qualifying container data.
-
-    :param ASnakeClient aspace_client: ASnakeClient instance.
-    :param int repo_id: ASpace repository ID.
-    :param int resource_id: ASpace resource ID for target collection.
-    :param bool use_db: If True, get ASpace data from DB, otherwise get it via the API.
-    :param bool use_cache: If True, get data from cache file, otherwise get it from Alma.
-    :return: A list of containers linked to published resources.
-    """
-    containers = None
-    aspace_cache_file = f"aspace_data_{resource_id}.json"
-    # If using cache, get data from file if it exists.
-    if use_cache:
-        logger.info(f"Reading ASpace data from cache file {aspace_cache_file}")
-        containers = read_from_cache(aspace_cache_file)
-    # If still no containers, retrieve current data from ASpace.
-    if not containers:
-        if use_db:
-            db_settings = aspace_client.config.get("database")
-            container_refs = get_container_refs_from_db(db_settings, resource_id)
-        else:
-            container_refs = get_container_refs_from_api(
-                aspace_client, repo_id, resource_id
-            )
-
-        # The top containers endpoint returns refs, so we need to get the full container JSON.
-        containers = _get_containers_from_container_refs(aspace_client, container_refs)
-
-        # Cache data in file for possible later use.
-        logger.info(f"Caching ASpace data in {aspace_cache_file}")
-        write_json_output(containers, aspace_cache_file, write_cache=True)
-
-    return containers
 
 
 def print_unhandled_data(unhandled_data: dict) -> None:
@@ -323,8 +271,9 @@ def _remove_barcodes_from_aspace(
     if args.use_log:
         container_refs = _get_container_refs_from_log_file(args.use_log)
         print(f"Retrieving container information from {args.use_log}...")
-        aspace_containers = _get_containers_from_container_refs(
-            aspace_client, container_refs
+        # Undo every container the log says was barcoded, published or not.
+        aspace_containers = get_containers_from_container_refs(
+            aspace_client, container_refs, include_unpublished=True
         )
     else:
         print("Retrieving container information from ASpace...")
@@ -334,6 +283,8 @@ def _remove_barcodes_from_aspace(
             resource_id=args.resource_id,
             use_db=args.use_db,
             use_cache=args.use_cache,
+            include_unpublished=not args.exclude_unpublished,
+            logger=logger,
         )
     # Make sure returned containers have barcodes
     top_containers_with_barcodes = [tc for tc in aspace_containers if tc.get("barcode")]
@@ -426,7 +377,13 @@ def main() -> None:
     logger.info(f"Found {len(alma_items)} items in Alma")
 
     aspace_containers = get_aspace_containers(
-        aspace_client, args.repo_id, args.resource_id, args.use_db, args.use_cache
+        aspace_client,
+        args.repo_id,
+        args.resource_id,
+        args.use_db,
+        args.use_cache,
+        include_unpublished=not args.exclude_unpublished,
+        logger=logger,
     )
     logger.info(f"Found {len(aspace_containers)} top containers in ASpace")
 
