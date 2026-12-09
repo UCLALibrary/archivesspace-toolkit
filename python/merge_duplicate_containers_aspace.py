@@ -52,6 +52,14 @@ def _get_args() -> argparse.Namespace:
         action="store_true",
         help="Run in dry run mode, without making any changes to ArchivesSpace.",
     )
+    parser.add_argument(
+        "--exclude_unpublished",
+        action="store_true",
+        help=(
+            "Leave out top containers and archival objects that are unpublished "
+            "or suppressed. By default they are included."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -59,15 +67,20 @@ def _get_tcs_grouped_by_type_and_indicator(
     aspace_client: ASnakeClient,
     db_config: dict,
     resource_id: int,
+    include_unpublished: bool = True,
 ) -> defaultdict[tuple[str, str], list[dict]]:
     """Get all top containers in the resource grouped by (type, indicator).
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param dict db_config: DB connection settings.
     :param int resource_id: The ID of the resource to process.
+    :param bool include_unpublished: If True (the default), include containers
+        linked only to unpublished or suppressed archival objects.
     :return: A dictionary with (type, indicator) keys, and lists of top container records as values.
     """
-    container_refs = get_container_refs_from_db(db_config, resource_id)
+    container_refs = get_container_refs_from_db(
+        db_config, resource_id, include_unpublished=include_unpublished
+    )
     logger.info(
         f"Fetched {len(container_refs)} container{'s' if len(container_refs) > 1 else ''} "
         f"for resource ID {resource_id}"
@@ -91,32 +104,28 @@ def _get_tcs_grouped_by_type_and_indicator(
     return tcs_grouped_by_type_and_indicator
 
 
-def _resolve_aos_for_tcs(
-    aspace_client: ASnakeClient, db_config: dict, tcs: list[dict]
+def _add_ao_refs_to_tcs(
+    db_config: dict, tcs: list[dict], include_unpublished: bool = True
 ) -> list[dict]:
-    """Resolve archival object refs to archival object dicts for a list of top container records.
+    """Add the refs of each top container's linked archival objects, used to choose
+    the canonical top container, to a temporary field on each container.
 
-    :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
+    Only the number of archival objects is used, so they aren't fetched from the API.
+    That also means suppressed archival objects are counted even if the API account
+    isn't allowed to see suppressed records.
+
     :param dict db_config: DB connection settings.
     :param list[dict] tcs: List of top container records.
+    :param bool include_unpublished: If True (the default), count unpublished and
+        suppressed archival objects too.
     :return: A list of top container records
-        with related archival object dicts stored in a temporary field.
+        with related archival object refs stored in a temporary field.
     """
     for tc in tcs:
-        tc["_related_aos_temp"] = []
         tc_id = int(tc.get("uri", "0").split("/")[-1])
-        ao_refs = get_ao_refs_for_top_container_from_db(db_config, tc_id)
-        for ao_ref in ao_refs:
-            try:
-                response = aspace_client.get(ao_ref)
-                response.raise_for_status()
-                archival_object = response.json()
-                tc["_related_aos_temp"].append(archival_object)
-            except Exception as err:
-                logger.error(
-                    f"Error fetching archival object {ao_ref}: {err}. Skipping."
-                )
-                continue
+        tc["_related_aos_temp"] = get_ao_refs_for_top_container_from_db(
+            db_config, tc_id, include_unpublished=include_unpublished
+        )
     return tcs
 
 
@@ -168,7 +177,8 @@ def _partition_false_duplicates(
 def _determine_canonical_tc(tcs: list[dict]) -> tuple[dict, list[dict]]:
     """Determine the canonical top container from a list of top container records.
 
-    Uses the record with the most related archival objects,
+    Uses the record with the most related archival objects (counted from the
+    `_related_aos_temp` field added by `_add_ao_refs_to_tcs`),
     or the oldest creation time if there are ties.
 
     :param list[dict] tcs: List of top container records.
@@ -241,11 +251,15 @@ def _merge_top_containers(
     return True
 
 
-def _print_summary(summary: dict, dry_run: bool) -> None:
+def _print_summary(
+    summary: dict, dry_run: bool, include_unpublished: bool = True
+) -> None:
     """Add summary info to the log and print a friendly message to the console.
 
     :param dict summary: Dict containing summary info for the run.
     :param bool dry_run: If True, print a dry run report.
+    :param bool include_unpublished: Whether the run included unpublished
+        and suppressed records, which changes the closing note.
     """
     lines = [
         f"{'*' * 5} {'DRY RUN' if dry_run else ''} SUMMARY {'*' * 5}",
@@ -270,13 +284,20 @@ def _print_summary(summary: dict, dry_run: bool) -> None:
                 f"Failed merges: {summary['Failed merges']}",
             ]
         )
-    # Containers come from get_container_refs_from_db(), which only returns containers
-    # linked to a published, unsuppressed AO. Say so, since it explains why groups
-    # visible in the staff UI or in a direct database query may not appear here.
-    lines.append(
-        "Note: only top containers linked to at least one published, "
-        "unsuppressed archival object are included."
-    )
+    if include_unpublished:
+        lines.append(
+            "Note: top containers and archival objects were included "
+            "whether published or not."
+        )
+    else:
+        # Containers come from get_container_refs_from_db(), which then only returns
+        # containers linked to a published, unsuppressed AO. Say so, since it explains
+        # why groups visible in the staff UI or in a database query may not appear here.
+        lines.append(
+            "Note: only top containers linked to at least one published, "
+            "unsuppressed archival object are included, and only those "
+            "archival objects are counted."
+        )
     lines.append(f"{'*' * len(lines[0])}")
     for line in lines:
         print(line)
@@ -287,6 +308,7 @@ def _get_duplicate_groups(
     aspace_client: ASnakeClient,
     db_config: dict,
     resource_id: int,
+    include_unpublished: bool = True,
 ) -> list[tuple[str, str, list[dict]]]:
     """Retrieve top containers in the resource
     and identify duplicate groups as those with the same type and indicator.
@@ -294,11 +316,13 @@ def _get_duplicate_groups(
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param dict db_config: DB connection settings.
     :param int resource_id: The ID of the resource to process.
+    :param bool include_unpublished: If True (the default), include containers
+        linked only to unpublished or suppressed archival objects.
     :return: A list of tuples representing duplicate groups,
     comprising type, indicator, and a list of top container records.
     """
     tcs_grouped_by_type_and_indicator = _get_tcs_grouped_by_type_and_indicator(
-        aspace_client, db_config, resource_id
+        aspace_client, db_config, resource_id, include_unpublished
     )
 
     duplicate_groups: list[tuple[str, str, list[dict]]] = [
@@ -327,9 +351,14 @@ def _process_duplicates_in_collection(
     repo_id: int,
     resource_id: int,
     dry_run: bool,
+    include_unpublished: bool = True,
 ) -> None:
     """Merge duplicate top containers in ArchivesSpace,
     for a given collection (identified by `resource_id`).
+
+    If include_unpublished is True (the default), containers linked only to
+    unpublished or suppressed archival objects are included, and those archival
+    objects are counted when choosing the canonical container.
 
     Summary of LSC ticket:
         1. Retrieve all top containers in the collection.
@@ -342,7 +371,9 @@ def _process_duplicates_in_collection(
         preserving archival object links in the process.
         5. Delete the duplicate top container(s).
     """
-    duplicate_groups = _get_duplicate_groups(aspace_client, db_config, resource_id)
+    duplicate_groups = _get_duplicate_groups(
+        aspace_client, db_config, resource_id, include_unpublished
+    )
     # If no duplicate groups are found, log a note and return
     if not duplicate_groups:
         logger.info(f"No duplicate top containers found for Resource ID {resource_id}.")
@@ -382,9 +413,8 @@ def _process_duplicates_in_collection(
             summary["Groups not merged (fewer than 2 real containers)"] += 1
             continue
 
-        # Resolve AO refs to their full dictionaries,
-        # used to choose the canonical top container.
-        tcs = _resolve_aos_for_tcs(aspace_client, db_config, tcs)
+        # Get the linked AO refs, used to choose the canonical top container.
+        tcs = _add_ao_refs_to_tcs(db_config, tcs, include_unpublished)
 
         canonical_tc, duplicate_tcs = _determine_canonical_tc(tcs)
 
@@ -402,7 +432,7 @@ def _process_duplicates_in_collection(
             continue
         summary["Successful merges"] += 1
 
-    _print_summary(summary, dry_run)
+    _print_summary(summary, dry_run, include_unpublished)
 
 
 def main() -> None:
@@ -415,7 +445,12 @@ def main() -> None:
     aspace_client = ASnakeClient(**config)
 
     _process_duplicates_in_collection(
-        aspace_client, db_config, args.repo_id, args.resource_id, args.dry_run
+        aspace_client,
+        db_config,
+        args.repo_id,
+        args.resource_id,
+        args.dry_run,
+        include_unpublished=not args.exclude_unpublished,
     )
 
 
