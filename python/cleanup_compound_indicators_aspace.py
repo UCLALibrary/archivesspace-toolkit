@@ -168,7 +168,7 @@ def _get_all_top_containers(
     # is reused rather than duplicated. Whether a compound container is replaced is
     # decided separately, in _cleanup_compound_tc().
     container_refs = get_container_refs_from_db(
-        db_config, resource_id, include_unpublished=True
+        db_config, resource_id, exclude_unpublished=False
     )
 
     logger.info(
@@ -432,7 +432,7 @@ def _delete_top_container(
 
 
 def _get_unsafe_link_problems(
-    linked_records: list[dict], include_unpublished: bool
+    linked_records: list[dict], exclude_unpublished: bool
 ) -> tuple[str, str] | None:
     """Check whether any record linked to a compound top container would lose its link
     if the container were replaced, because the script can't or won't relink it.
@@ -441,7 +441,7 @@ def _get_unsafe_link_problems(
 
     :param list[dict] linked_records: Records linked to the compound top container,
         from `get_records_linked_to_top_container_from_db`.
-    :param bool include_unpublished: If False, unpublished archival objects
+    :param bool exclude_unpublished: If True, unpublished archival objects
         won't be relinked, so they count as a problem.
     :return: None if every linked record can be relinked, otherwise a tuple of
         (reason, details) for the skipped-containers report.
@@ -464,7 +464,7 @@ def _get_unsafe_link_problems(
             ],
         ),
     ]
-    if not include_unpublished:
+    if exclude_unpublished:
         problems.append(
             (
                 "Linked to unpublished archival objects, which --exclude_unpublished "
@@ -516,7 +516,7 @@ def _cleanup_compound_tc(
     tcs_by_indicator: dict[str, list[dict]],
     db_config: dict,
     dry_run: bool,
-    include_unpublished: bool = True,
+    exclude_unpublished: bool = False,
 ) -> dict | None:
     """Replace one compound top container with individual top containers:
     reuse or create one container per indicator, relink the archival objects,
@@ -527,8 +527,8 @@ def _cleanup_compound_tc(
     container is only deleted if every archival object was relinked.
 
     A compound container is skipped if it's linked to a record that can't be relinked:
-    a suppressed archival object, a resource or accession, or (if include_unpublished
-    is False) an unpublished archival object.
+    a suppressed archival object, a resource or accession, or (if exclude_unpublished
+    is True) an unpublished archival object.
 
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param int repo_id: Target ASpace repository ID.
@@ -539,8 +539,9 @@ def _cleanup_compound_tc(
         Updated in place as containers are created.
     :param dict db_config: DB connection settings.
     :param bool dry_run: If True, log all intended changes without making API writes.
-    :param bool include_unpublished: If True (the default), relink unpublished
-        archival objects too. If False, skip compound containers linked to any.
+    :param bool exclude_unpublished: If True, skip compound containers linked to
+        any unpublished archival object. If False (the default), relink those
+        archival objects too.
     :return: None if the compound container was replaced, otherwise a report row
         (see `_skip_compound_tc`) explaining why it was left in place.
     """
@@ -585,7 +586,7 @@ def _cleanup_compound_tc(
     linked_records = get_records_linked_to_top_container_from_db(
         db_config, get_top_container_id(compound_uri)
     )
-    link_problems = _get_unsafe_link_problems(linked_records, include_unpublished)
+    link_problems = _get_unsafe_link_problems(linked_records, exclude_unpublished)
     if link_problems:
         reason, details = link_problems
         return _skip_compound_tc(compound_tc, reason, details)
@@ -674,7 +675,7 @@ def _cleanup_compound_indicators(
     resource_id: int,
     db_config: dict,
     dry_run: bool,
-    include_unpublished: bool = True,
+    exclude_unpublished: bool = False,
 ) -> list[dict]:
     """Cleanup compound box indicators for the given resource.
 
@@ -683,9 +684,9 @@ def _cleanup_compound_indicators(
     :param int resource_id: ASpace resource ID for the target collection.
     :param dict db_config: DB connection settings.
     :param bool dry_run: If True, log all intended changes without making API writes.
-    :param bool include_unpublished: If True (the default), compound containers
-        linked to unpublished archival objects are replaced, and those archival
-        objects relinked. If False, those compound containers are skipped.
+    :param bool exclude_unpublished: If True, compound containers linked to
+        unpublished archival objects are skipped. If False (the default), they're
+        replaced, and those archival objects relinked.
     :return: Report rows for compound containers that were left in place
         for manual review (see `_skip_compound_tc`).
     """
@@ -720,7 +721,7 @@ def _cleanup_compound_indicators(
             tcs_by_indicator,
             db_config,
             dry_run,
-            include_unpublished,
+            exclude_unpublished,
         )
         if skipped_row:
             skipped_rows.append(skipped_row)
@@ -777,7 +778,7 @@ def main() -> None:
         resource_id=args.resource_id,
         db_config=db_config,
         dry_run=args.dry_run,
-        include_unpublished=not args.exclude_unpublished,
+        exclude_unpublished=args.exclude_unpublished,
     )
 
 

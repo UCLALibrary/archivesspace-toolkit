@@ -101,7 +101,9 @@ def get_container_refs(
     :return: A set of container refs.
     """
     if use_db:
-        return get_container_refs_from_db(db_settings, int(collection_id))
+        return get_container_refs_from_db(
+            db_settings, int(collection_id), exclude_unpublished=True
+        )
     return get_containers_in_collection(aspace_client, collection_id)
 
 

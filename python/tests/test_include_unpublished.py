@@ -1,4 +1,4 @@
-"""Tests for the include_unpublished option of the shared top container functions,
+"""Tests for the exclude_unpublished option of the shared top container functions,
 and of the scripts that use them. Database calls are mocked, so these check which
 queries are sent and how results are used, not the SQL itself."""
 
@@ -48,19 +48,19 @@ class TestPublishFilterInQueries(unittest.TestCase):
             (get_ao_titles_for_top_container_from_db, {"ao_title": "Letters"}),
         ]
         for function, row in cases:
-            for include_unpublished in (True, False):
+            for exclude_unpublished in (True, False):
                 with self.subTest(
-                    function=function.__name__, include_unpublished=include_unpublished
+                    function=function.__name__, exclude_unpublished=exclude_unpublished
                 ):
                     connect = _mock_connect([row])
                     with patch("utils.aspace_utils.connect", connect):
-                        function({}, 1, include_unpublished=include_unpublished)
+                        function({}, 1, exclude_unpublished)
                     query = _executed_query(connect)
-                    if include_unpublished:
+                    if exclude_unpublished:
+                        self.assertIn(PUBLISHED_AO_FILTER, query)
+                    else:
                         self.assertNotIn("ao.publish", query)
                         self.assertNotIn("ao.suppressed", query)
-                    else:
-                        self.assertIn(PUBLISHED_AO_FILTER, query)
 
 
 def _instance_row(
@@ -151,17 +151,15 @@ UNPUBLISHED_TC = {"uri": "/tc/2", "is_linked_to_published_record": False}
 class TestGetContainersFromContainerRefs(unittest.TestCase):
     """Tests for get_containers_from_container_refs()."""
 
-    def test_unpublished_kept_when_included(self):
+    def test_unpublished_kept_by_default(self):
         client = _mock_client([PUBLISHED_TC, UNPUBLISHED_TC])
-        containers = get_containers_from_container_refs(
-            client, {"/tc/1", "/tc/2"}, include_unpublished=True
-        )
+        containers = get_containers_from_container_refs(client, {"/tc/1", "/tc/2"})
         self.assertCountEqual(containers, [PUBLISHED_TC, UNPUBLISHED_TC])
 
     def test_unpublished_dropped_when_excluded(self):
         client = _mock_client([PUBLISHED_TC, UNPUBLISHED_TC])
         containers = get_containers_from_container_refs(
-            client, {"/tc/1", "/tc/2"}, include_unpublished=False
+            client, {"/tc/1", "/tc/2"}, exclude_unpublished=True
         )
         self.assertEqual(containers, [PUBLISHED_TC])
 
@@ -174,15 +172,13 @@ class TestGetAspaceContainers(unittest.TestCase):
     """Tests for get_aspace_containers(). The arguments after self are the mocks,
     in reverse order of the decorators."""
 
-    def test_include_unpublished_uses_database_even_without_use_db(
+    def test_default_uses_database_even_without_use_db(
         self, from_db, from_api, read_cache, write_cache
     ):
         client = _mock_client([PUBLISHED_TC, UNPUBLISHED_TC], database={"host": "db"})
-        containers = get_aspace_containers(
-            client, 2, 5, use_db=False, use_cache=False, include_unpublished=True
-        )
+        containers = get_aspace_containers(client, 2, 5, use_db=False, use_cache=False)
         self.assertCountEqual(containers, [PUBLISHED_TC, UNPUBLISHED_TC])
-        from_db.assert_called_once_with({"host": "db"}, 5, include_unpublished=True)
+        from_db.assert_called_once_with({"host": "db"}, 5, False)
         from_api.assert_not_called()
         self.assertEqual(
             write_cache.call_args.args[1], "aspace_data_5_with_unpublished.json"
@@ -193,7 +189,7 @@ class TestGetAspaceContainers(unittest.TestCase):
     ):
         client = _mock_client([PUBLISHED_TC, UNPUBLISHED_TC])
         containers = get_aspace_containers(
-            client, 2, 5, use_db=False, use_cache=False, include_unpublished=False
+            client, 2, 5, use_db=False, use_cache=False, exclude_unpublished=True
         )
         self.assertEqual(containers, [PUBLISHED_TC])
         from_api.assert_called_once_with(client, 2, 5)
@@ -205,18 +201,16 @@ class TestGetAspaceContainers(unittest.TestCase):
     ):
         client = _mock_client([PUBLISHED_TC, UNPUBLISHED_TC], database={"host": "db"})
         get_aspace_containers(
-            client, 2, 5, use_db=True, use_cache=False, include_unpublished=False
+            client, 2, 5, use_db=True, use_cache=False, exclude_unpublished=True
         )
-        from_db.assert_called_once_with({"host": "db"}, 5, include_unpublished=False)
+        from_db.assert_called_once_with({"host": "db"}, 5, True)
 
     def test_missing_database_settings(
         self, from_db, from_api, read_cache, write_cache
     ):
         client = _mock_client([PUBLISHED_TC])
         with self.assertRaises(ValueError):
-            get_aspace_containers(
-                client, 2, 5, use_db=False, use_cache=False, include_unpublished=True
-            )
+            get_aspace_containers(client, 2, 5, use_db=False, use_cache=False)
 
 
 class TestMergeCountsAoRefs(unittest.TestCase):
@@ -228,14 +222,14 @@ class TestMergeCountsAoRefs(unittest.TestCase):
             "merge_duplicate_containers_aspace.get_ao_refs_for_top_container_from_db",
             return_value=["/ao/1", "/ao/2"],
         ) as get_refs:
-            result = _add_ao_refs_to_tcs({}, tcs, include_unpublished=True)
+            result = _add_ao_refs_to_tcs({}, tcs)
         self.assertEqual(result[0]["_related_aos_temp"], ["/ao/1", "/ao/2"])
-        get_refs.assert_called_once_with({}, 7, include_unpublished=True)
+        get_refs.assert_called_once_with({}, 7, False)
 
 
 class TestReconcileReport(unittest.TestCase):
     """reconcile_containers_bibs reports whether each container is linked to a
-    published record, and passes include_unpublished to the title lookup."""
+    published record, and passes exclude_unpublished to the title lookup."""
 
     def test_linked_to_published_values(self):
         self.assertEqual(
@@ -254,18 +248,16 @@ class TestReconcileReport(unittest.TestCase):
             "type": "box",
             "is_linked_to_published_record": False,
         }
-        for include_unpublished in (True, False):
-            with self.subTest(include_unpublished=include_unpublished):
+        for exclude_unpublished in (True, False):
+            with self.subTest(exclude_unpublished=exclude_unpublished):
                 with patch(
                     "reconcile_containers_bibs.get_ao_titles_for_top_container_from_db",
                     return_value=["Draft", "Notes"],
                 ) as get_titles:
                     rows = _prepare_aspace_missing_report_rows(
-                        [tc], "LSC-1", "Papers", {}, include_unpublished
+                        [tc], "LSC-1", "Papers", {}, exclude_unpublished
                     )
-                get_titles.assert_called_once_with(
-                    {}, 7, include_unpublished=include_unpublished
-                )
+                get_titles.assert_called_once_with({}, 7, exclude_unpublished)
                 self.assertEqual(rows[0]["Linked Archival Objects"], "Draft; Notes")
                 self.assertEqual(rows[0]["Linked to Published Record"], "No")
 
@@ -294,19 +286,19 @@ class TestCleanupLinkChecks(unittest.TestCase):
             _linked_record(),
             _linked_record("/repositories/2/archival_objects/2"),
         ]
-        self.assertIsNone(_get_unsafe_link_problems(records, include_unpublished=False))
+        self.assertIsNone(_get_unsafe_link_problems(records, exclude_unpublished=True))
 
     def test_unpublished_only_a_problem_when_excluded(self):
         records = [_linked_record(publish=False)]
-        self.assertIsNone(_get_unsafe_link_problems(records, include_unpublished=True))
+        self.assertIsNone(_get_unsafe_link_problems(records, exclude_unpublished=False))
         self.assertIsNotNone(
-            _get_unsafe_link_problems(records, include_unpublished=False)
+            _get_unsafe_link_problems(records, exclude_unpublished=True)
         )
 
     def test_suppressed_always_a_problem(self):
         records = [_linked_record(suppressed=True)]
         self.assertIsNotNone(
-            _get_unsafe_link_problems(records, include_unpublished=True)
+            _get_unsafe_link_problems(records, exclude_unpublished=False)
         )
 
     def test_all_problems_reported(self):
@@ -317,7 +309,7 @@ class TestCleanupLinkChecks(unittest.TestCase):
             _linked_record(suppressed_ao, suppressed=True),
             _linked_record(),
         ]
-        problems = _get_unsafe_link_problems(records, include_unpublished=True)
+        problems = _get_unsafe_link_problems(records, exclude_unpublished=False)
         assert problems is not None
         reason, details = problems
         self.assertIn("resource or accession", reason)

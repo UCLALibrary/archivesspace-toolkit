@@ -106,7 +106,7 @@ def _get_all_top_containers_for_resource(
     aspace_client: ASnakeClient,
     db_config: dict,
     resource_id: int,
-    include_unpublished: bool = True,
+    exclude_unpublished: bool = False,
 ) -> list[dict]:
     """Fetch all top containers linked to the given resource, with their
     current location (if any) resolved inline.
@@ -114,12 +114,12 @@ def _get_all_top_containers_for_resource(
     :param ASnakeClient aspace_client: An authenticated ASnakeClient instance.
     :param dict db_config: DB connection settings.
     :param int resource_id: The ID of the resource to process.
-    :param bool include_unpublished: If True (the default), include containers
-        linked only to unpublished or suppressed archival objects.
+    :param bool exclude_unpublished: If True, leave out containers that aren't
+        linked to any published, unsuppressed archival object.
     :return: A list of top container dictionaries.
     """
     container_refs = get_container_refs_from_db(
-        db_config, resource_id, include_unpublished=include_unpublished
+        db_config, resource_id, exclude_unpublished
     )
 
     all_tcs: list[dict] = []
@@ -166,15 +166,15 @@ def _get_top_container_id(top_container: dict) -> int | None:
 
 
 def _get_linked_ao_titles(
-    top_container: dict, db_config: dict, include_unpublished: bool = True
+    top_container: dict, db_config: dict, exclude_unpublished: bool = False
 ) -> str:
     """Return a semicolon-separated list of archival object titles linked
     to the given top container, via a DB query.
 
     :param dict top_container: A top container dict.
     :param dict db_config: DB connection settings.
-    :param bool include_unpublished: If True (the default), include the titles of
-        unpublished and suppressed archival objects.
+    :param bool exclude_unpublished: If True, leave out the titles of unpublished
+        and suppressed archival objects.
     :return str: Semicolon-separated archival object titles, or "" if the
         top container's ID couldn't be determined or it has no linked
         archival objects. Individual titles may themselves be "" if the
@@ -189,7 +189,7 @@ def _get_linked_ao_titles(
         )
         return ""
     ao_titles = get_ao_titles_for_top_container_from_db(
-        db_config, tc_id, include_unpublished=include_unpublished
+        db_config, tc_id, exclude_unpublished
     )
     return "; ".join(ao_titles)
 
@@ -309,7 +309,7 @@ def _prepare_aspace_missing_report_rows(
     aspace_resource_id_human_readable: str,
     aspace_resource_title: str,
     db_config: dict,
-    include_unpublished: bool = True,
+    exclude_unpublished: bool = False,
 ) -> list[dict]:
     """Prepare CSV row dicts for ASpace top containers with no matching Alma item.
 
@@ -319,8 +319,8 @@ def _prepare_aspace_missing_report_rows(
     :param str aspace_resource_title: The title of the ASpace resource.
     :param dict db_config: DB connection settings, used to look up each top
         container's linked archival objects.
-    :param bool include_unpublished: If True (the default), list unpublished and
-        suppressed archival objects under "Linked Archival Objects".
+    :param bool exclude_unpublished: If True, leave unpublished and suppressed
+        archival objects out of "Linked Archival Objects".
     :return list[dict]: A list of CSV row dictionaries.
     """
     rows: list[dict] = []
@@ -333,7 +333,7 @@ def _prepare_aspace_missing_report_rows(
                 "Container Type": tc.get("type", ""),
                 "Location": _get_current_location_title(tc),
                 "Linked Archival Objects": _get_linked_ao_titles(
-                    tc, db_config, include_unpublished
+                    tc, db_config, exclude_unpublished
                 ),
                 "Linked to Published Record": _get_linked_to_published(tc),
             }
@@ -359,21 +359,19 @@ def main() -> None:
     if not db_config:
         raise ValueError("DB connection settings are required.")
 
-    include_unpublished = not args.exclude_unpublished
-
     print(
         f"Running container/item reconciliation for "
         f"ASpace resource ID: {args.resource_id}, "
         f"Alma Bib ID: {args.bib_id}, "
         f"Alma Holdings ID: {args.holdings_id}, "
         f"using match profile: {args.match_profile}, "
-        f"{'including' if include_unpublished else 'excluding'} "
+        f"{'excluding' if args.exclude_unpublished else 'including'} "
         f"unpublished and suppressed records"
     )
 
     # Get all top containers for the given collection from ASpace
     aspace_top_containers = _get_all_top_containers_for_resource(
-        aspace_client, db_config, args.resource_id, include_unpublished
+        aspace_client, db_config, args.resource_id, args.exclude_unpublished
     )
     print(
         f"Fetched {len(aspace_top_containers)} "
@@ -468,7 +466,7 @@ def main() -> None:
             aspace_resource_id_human_readable,
             aspace_resource_title,
             db_config,
-            include_unpublished,
+            args.exclude_unpublished,
         )
         aspace_output_path = write_dicts_to_csv(
             f"unmatched_aspace_containers_{aspace_resource_id_human_readable}_{timestamp}.csv",

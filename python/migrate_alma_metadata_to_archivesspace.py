@@ -540,7 +540,7 @@ def main() -> None:
         args.resource_id,
         args.use_db,
         args.use_cache,
-        include_unpublished=not args.exclude_unpublished,
+        args.exclude_unpublished,
         logger=logger,
     )
     logger.info(f"Found {len(aspace_containers)} top containers in ASpace")

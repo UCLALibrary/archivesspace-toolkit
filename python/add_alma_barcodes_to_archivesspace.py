@@ -273,7 +273,7 @@ def _remove_barcodes_from_aspace(
         print(f"Retrieving container information from {args.use_log}...")
         # Undo every container the log says was barcoded, published or not.
         aspace_containers = get_containers_from_container_refs(
-            aspace_client, container_refs, include_unpublished=True
+            aspace_client, container_refs, exclude_unpublished=False
         )
     else:
         print("Retrieving container information from ASpace...")
@@ -283,7 +283,7 @@ def _remove_barcodes_from_aspace(
             resource_id=args.resource_id,
             use_db=args.use_db,
             use_cache=args.use_cache,
-            include_unpublished=not args.exclude_unpublished,
+            exclude_unpublished=args.exclude_unpublished,
             logger=logger,
         )
     # Make sure returned containers have barcodes
@@ -382,7 +382,7 @@ def main() -> None:
         args.resource_id,
         args.use_db,
         args.use_cache,
-        include_unpublished=not args.exclude_unpublished,
+        args.exclude_unpublished,
         logger=logger,
     )
     logger.info(f"Found {len(aspace_containers)} top containers in ASpace")
