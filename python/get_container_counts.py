@@ -51,7 +51,7 @@ def main() -> None:
                     resource_id = int(row["ArchivesSpace Rec ID"])
                     # Counting container refs, rather than getting all container data
                     container_refs = get_container_refs_from_db(
-                        db_settings, resource_id
+                        db_settings, resource_id, exclude_unpublished=True
                     )
                     row["container_count"] = len(container_refs)
                     rows_updated_with_counts += 1

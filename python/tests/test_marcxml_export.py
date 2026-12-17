@@ -70,12 +70,12 @@ class TestGetResource(unittest.TestCase):
             params={"include_unpublished_marc": "false"},
         )
 
-    def test_include_unpublished(self):
+    def test_include_unpublished_marc(self):
         client = _make_client(
             resources={"/repositories/2/resources/1": _make_resource_data(1)},
             exports={"/repositories/2/resources/marc21/1.xml": (200, VALID_MARCXML)},
         )
-        get_resource(client, 1, include_marcxml=True, include_unpublished=True)
+        get_resource(client, 1, include_marcxml=True, include_unpublished_marc=True)
         client.get.assert_called_with(
             "/repositories/2/resources/marc21/1.xml",
             params={"include_unpublished_marc": "true"},
